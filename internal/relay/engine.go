@@ -340,10 +340,6 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	client, _ := e.Egress.ClientFor(&dbSnap, area)
 	ctx.HTTPClient = client
 
-	if pah, ok := ad.(PlayActionHandler); ok && pah.HandlePlayAction(w, r, barePath, client, ctx) {
-		return
-	}
-
 	cacheable := dbSnap.CacheOn && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		ad.IsCacheablePath(r, barePath, clientType) && !ad.IsNoCachePath(r, barePath, clientType)
 	cacheKey := ad.ID() + "|" + clientType + "|" + sub + "|" + area + "|" + fwdURL

@@ -81,11 +81,6 @@ type PlatformAdapter interface {
 	RefreshAccount(ctx context.Context, client *http.Client, acc *store.Account) (bool, string)
 }
 
-// PlayActionHandler 允许适配器在通过统一鉴权与账号选取后，直接拦截并响应特定本地中转端点（如免签 JSON 取流）。
-type PlayActionHandler interface {
-	HandlePlayAction(w http.ResponseWriter, r *http.Request, barePath string, client *http.Client, ctx *RequestContext) bool
-}
-
 type BaseAdapter struct {
 	id           string
 	name         string

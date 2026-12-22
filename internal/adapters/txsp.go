@@ -167,7 +167,7 @@ func isHighQualityDefn(defn string) bool {
 	return false
 }
 
-// RewriteURL 规范化 libtvkplayer.so 短路径别名并保持客户端 cKey/guid 原样（防止 em=85, exem=-16）；
+// RewriteURL 规范化 libtvkplayer.so 短路径别名；当账号绑定了固定设备指纹时统一替换 Query 中的 qimei36/guid 并离线重算 cKey；
 // 当以普通 VIP / Web VIP 账号服务云视听 TV 时，将超出 1080P 的清晰度降档至 fhd。
 func (t *TxspAdapter) RewriteURL(rawURL string, ctx *relay.RequestContext) string {
 	idx := strings.IndexByte(rawURL, '?')
@@ -194,6 +194,12 @@ func (t *TxspAdapter) RewriteURL(rawURL string, ctx *relay.RequestContext) strin
 			}
 		}
 	}
+	if qs != "" {
+		if newQS, ok := applyTxspProfileToQueryString(qs, ctx); ok {
+			qs = newQS
+			changed = true
+		}
+	}
 	if !changed {
 		return rawURL
 	}
@@ -203,7 +209,7 @@ func (t *TxspAdapter) RewriteURL(rawURL string, ctx *relay.RequestContext) strin
 	return bare + "?" + qs
 }
 
-// RewriteHeaders 在保留客户端 cKey/guid 设备指纹的前提下，合并账号池 VIP Cookie 并同步清洗/注入 tv_cookie 头。
+// RewriteHeaders 合并账号池 VIP Cookie、清洗/注入 tv_cookie 头，并在账号绑定固定设备指纹时统一替换 Qimei36/Q-UA/vdevice_qimei36。
 func (t *TxspAdapter) RewriteHeaders(h http.Header, ctx *relay.RequestContext) {
 	t.BaseAdapter.RewriteHeaders(h, ctx)
 	tvCookieKey, tvCookieVal := findHeaderCaseInsensitive(h, "tv_cookie")
@@ -231,6 +237,7 @@ func (t *TxspAdapter) RewriteHeaders(h http.Header, ctx *relay.RequestContext) {
 			h["tv_cookie"] = []string{mergedTV}
 		}
 	}
+	applyTxspProfileToHeaders(h, ctx)
 }
 
 func findHeaderCaseInsensitive(h http.Header, target string) (string, string) {
@@ -371,6 +378,9 @@ func (t *TxspAdapter) RewriteBody(body []byte, contentType string, ctx *relay.Re
 				}
 			}
 		}
+		if applyTxspProfileToJSON(payload, ctx) {
+			modified = true
+		}
 		if !modified {
 			return body
 		}
@@ -418,10 +428,14 @@ func (t *TxspAdapter) RewriteBody(body []byte, contentType string, ctx *relay.Re
 			}
 			outSegs = append(outSegs, seg)
 		}
+		formBody := strings.Join(outSegs, "&")
+		if newFormBody, ok := applyTxspProfileToQueryString(formBody, ctx); ok {
+			return []byte(newFormBody)
+		}
 		if !modified {
 			return body
 		}
-		return []byte(strings.Join(outSegs, "&"))
+		return []byte(formBody)
 	}
 	return body
 }

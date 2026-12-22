@@ -11,8 +11,8 @@
 
 在**不修改客户端官方业务登录态**（客户端保持未登录）的前提下，实现以下 6 大能力闭环：
 
-1. **取流与播控中转解析**：仅将极少数核心取流与播控/DRM 校验接口（`getvinfo`、`batchvinfo`、`getvkey`、`getvbkey`、`playable`、`trial_act`、`jgauth`、`checktime`、`getckc`）接入 Go 中转网关 `:8611/:8612/:8613`；其余发现页、图片 CDN、详情展示全部直连不走代理。
-2. **设备指纹隔离防封**：固定播放器层对外可见的 `guid`（`TVKCommParams.getStaGuid()`），确保客户端原生计算 `cKey` 不报错的同时，避免大量客户端设备指纹混用污染账号池。
+1. **取流与播控中转解析**：仅将极少数核心取流与播控/DRM 校验接口（`getvinfo`、`batchvinfo`、`getvkey`、`getvbkey`、`playable`、`trial_act`、`jgauth`、`checktime`、`getckc`）接入 Go 中转网关统一业务端口 `:8601`（路径前缀 `/_p/txsp/<tv|app>/<sub>/`）；其余发现页、图片 CDN、详情展示全部直连不走代理。
+2. **全链路设备指纹隔离防封与离线 `cKey` 重算**：通过账号级 `DeviceProfile` 统一绑定 `guid`、`qimei36`、`Q-UA` 等指纹。服务端先在鉴权阶段提取客户端真实 `Qimei36`/`guid` 用于授权与并发统计，回源时再全量替换 Header / Cookie / Query / Body（含 `/batchvinfo` 嵌套请求）为账号绑定指纹，并使用内置的纯离线 `cKey` 算法（`internal/adapters/txsp_ckey.go`，`encryptVer=7.1`）自动重算 `cKey`。
 3. **画质解锁与跨级兜底**：支持未登录端直接拉取 `4K` / `臻彩MAX` 档位（SVIP 账号时）；若后端账号池当前仅配置普通 `VIP`，服务端会自动将 `uhd`/`dolby`/`hdr10`/`4k` 降档为 `fhd` (1080P)，防止被上游拒流退回 3 分钟试看。
 4. **全链路彻底去广告**：结合客户端 Java SDK 开关/视图截断 + `OkHttp` 与底层 `AdCore HttpURLConnection` 双网络引擎劫持 + 服务端空广告 Stub 与 M3U8 SSAI 广告切片清除，消灭开屏广告、前贴片广告及剧集详情页小窗 `10s后关闭` 贴片。
 5. **双层签名校验绕过与零损增量打包**：引入 Java+Native 双层 `SigKiller`（Java 层代理 `PackageManager`/`CREATOR` + Native `libsigkiller.so` 挂钩 PLT/GOT 与 Seccomp-BPF 路径重定向），配合只换 DEX/SO 的 `fast_dex_patch.py` 实现 Google test key 签名零崩溃安装。
@@ -24,22 +24,24 @@
 
 ### 2.1 客户端精确劫持点（仅改取流与播控，不全局替换域名）
 
-| 模块 | 文件路径 | 改动内容 | 目标端口 |
+| 模块 | 文件路径 | 改动内容 | 目标入口（统一端口 `:8601`） |
 | :--- | :--- | :--- | :--- |
-| TVK 播放器配置常量 | `smali_classes3/com/tencent/qqlive/tvkplayer/tools/config/d.smali` | 将 `getvinfo`/`batchvinfo`/`getvkey`/`getvbkey`/`checktime` URL 及主机名字段 `f`/`g` 指向中转网关 | `:8611` (`vv`) |
-| VOD 取流主入口 | `smali_classes3/com/tencent/qqlive/tvkplayer/vinfo/vod/b.smali` (`e()`) | 直接返回 `http://<SERVER>:8611/_rk/<RELAY_KEY>/getvinfo` | `:8611` (`vv`) |
-| 批量取流与校时 | `smali_classes3/ye/a.smali`、`vc/a.smali` | 指向 `batchvinfo`、`checktime?otype=json` | `:8611` (`vv`) |
-| 播控试看与付费面板 | `smali_classes3/fc/a.smali` | `trial_act?hv=1`、`get_pay_panel?format=json`、`playable?version=1&format=json` | `:8612` (`tv`) |
-| 极光播放授权 (`jgauth`) | `smali/com/tencent/qqlivetv/windowplayer/module/business/PlayAuth.smali` | `PlayAuthRequest` 构造中将请求 URL 替换为 `:8613/_rk/<RELAY_KEY>/boss/jgauth` | `:8613` (`ottpauth`) |
-| Native `libtvkplayer` 兜底 | `sigkiller/jni/sigkiller.c` (`hook_curl_easy_setopt` + `hook_getaddrinfo`) | AArch64 16 字节 inline hook 住 `curl_easy_setopt(CURLOPT_URL)`，把直连 `vv/vv6/bkvv/bkvv6/testvv.video.qq.com/` 改写至中转端口并强制 `CURLOPT_PROTOCOLS \|= 1` 放行 HTTP | `:8617` / 中转 |
+| TVK 播放器配置常量 | `smali_classes3/com/tencent/qqlive/tvkplayer/tools/config/d.smali` | 将 `getvinfo`/`batchvinfo`/`getvkey`/`getvbkey`/`checktime` URL 及主机名字段 `f`/`g` 指向中转网关 | `:8601/_p/txsp/tv/vv/` |
+| VOD 取流主入口 | `smali_classes3/com/tencent/qqlive/tvkplayer/vinfo/vod/b.smali` (`e()`) | 直接返回 `http://<SERVER>:8601/_p/txsp/tv/vv/_rk/<RELAY_KEY>/getvinfo` | `:8601/_p/txsp/tv/vv/` |
+| 批量取流与校时 | `smali_classes3/ye/a.smali`、`vc/a.smali` | 指向 `batchvinfo`、`checktime?otype=json` | `:8601/_p/txsp/tv/vv/` |
+| 播控试看与付费面板 | `smali_classes3/fc/a.smali` | `trial_act?hv=1`、`get_pay_panel?format=json`、`playable?version=1&format=json` | `:8601/_p/txsp/tv/tv/` |
+| 极光播放授权 (`jgauth`) | `smali/com/tencent/qqlivetv/windowplayer/module/business/PlayAuth.smali` | `PlayAuthRequest` 构造中将请求 URL 替换为 `:8601/_p/txsp/tv/ottpauth/_rk/<RELAY_KEY>/boss/jgauth` | `:8601/_p/txsp/tv/ottpauth/` |
+| Native `libtvkplayer` 兜底 | `sigkiller/jni/sigkiller.c` (`hook_curl_easy_setopt` + `hook_getaddrinfo`) | AArch64 16 字节 inline hook 住 `curl_easy_setopt(CURLOPT_URL)`，把直连 `vv/vv6/bkvv/bkvv6/testvv.video.qq.com/` 改写至统一中转端口并强制 `CURLOPT_PROTOCOLS \|= 1` 放行 HTTP | `:8601/_p/txsp/app/vv/` / `tv/vv/` |
 
-### 2.2 固定 `guid` 与原生 `cKey` 兼容原理
+### 2.2 统一指纹替换与离线 `cKey` 重算（`internal/adapters/txsp_ckey.go` & `txsp_fingerprint.go`）
 
-腾讯 `getvinfo` 接口强依赖客户端携带的签名参数 `cKey`，而 `CKeyFacade.h(...)` 生成密文时会将播放器 `guid`、`vid` 与 `QIMEI` 一起打入签名槽位（若服务端擅自修改 query 里的 `guid` 而不重算 `cKey`，或此前某些脚本误把 `guid` 写入 `vid` 槽位，上游都会拒流并报错 `em=85, exem=-16`）。
+腾讯 `getvinfo` 接口依赖 `cKey`（内部封包包含 `mode`、`platform`、`tm`、`vid`、`appver`、`'4'+guid`、`BKDRHash(ro.serialno)`、`pkg_name`、`sdtfrom` 等字段，使用 16 轮 QQ TEA + `BKDRHash` 校验 + 自定义 Base64），同时风控侧还会通过 HTTP Header (`Qimei36`、`Q-UA`)、Cookie (`vdevice_qimei36`) 与请求体 (`qimei`/`qimei36`) 采集设备指纹。
 
-- **客户端侧**：修改 `smali_classes3/com/tencent/qqlive/tvkplayer/tools/baseinfo/TVKCommParams.smali` 的 `getStaGuid()`（L296-299），固定返回池内绑定的 32 位 `guid` 字符串（`"cb9f9d2db39511eebea6b8599feb9055"`），使客户端本地 `CKeyFacade` 使用固定指纹算出完全合法的 `cKey`。
-- **服务端侧 (`internal/adapters/txsp.go`)**：
-  - `RewriteURL` 保留客户端合法的 `cKey` 与 `guid`/`adpass` 原样不变，仅把 `/getvi`、`/gv` 别名规范化为 `/getvinfo`（`/chktime` -> `/checktime`）。
+- **未配置 `DeviceProfile` 时**：服务端保持客户端 `cKey`/`guid` 原样透传（仅规范化 `/getvi`->`/getvinfo`、`/chktime`->`/checktime`）。
+- **配置 `DeviceProfile`（`guid` / `qimei36` / `q_ua` / `serialno`）或 Cookie 内含 `vdevice_qimei36` 时**：
+  - `RewriteHeaders` 将 Header 中的 `Qimei36`/`X-Qimei36`/`Qimei`/`X-Qimei`、`Q-UA` 及 Cookie/`tv_cookie` 里的 `vdevice_qimei36`/`vdevice_guid` 统一替换为账号绑定指纹；
+  - `RewriteURL` 与 `RewriteBody`（Form 及 `/batchvinfo` JSON）统一替换 `qimei`/`qimei36`/`guid`，并在替换 `guid` 后调用 `GenTxspCKey` 离线重算 `cKey` 并设置 `encryptVer=7.1`。
+- **`TxspAdapter.AccountDefaultDeviceID`**：已实现该接口，`/__relay_identity` 可正常返回账号绑定的默认设备标识。
   - `RewriteHeaders` 通过 `mergeTxspAccountIntoCookie` 剥离客户端自身未登录脏字段后，同时向 `Cookie` 与云视听专用 `tv_cookie` 请求头合并注入账号池 VIP/SVIP 票据（`main_login`, `vqq_appid`, `vqq_openid`, `vqq_vuserid`, `vqq_access_token`, `vqq_vusession`, `v_vusession`, `v_vurefresh`, `uqm`, `loginv`, `kt_userid`, `kt_login`），并向 `tv_cookie` 自动补全短键 `vusession`、`vuserid`、`openid`、`access_token`、`is_vip=1`。
   - `RewriteBody` 对 `/boss/jgauth` 的 JSON body 补齐 `vuid`、`logintype`、`loginname`，对 POST form 清理客户端空 `vusession` 并把 `is_vip=0`/`viptype=0` 修正为 `1`。
   - `ScrubResponse` 针对返回体中的 `<ckc>` / `<license_url>` / `"ckc"` / `"licenseUrl"` 动态重写成中转代理路径 `/_ckc/<scheme>/<host>/...`，确保随后请求 DRM Key 时自动携带 VIP Cookie；同时用 `txspJsonSecretRe` / `txspXmlSecretRe` 擦除回传字段中的敏感凭据，实现 `stealth` 隐身无透传。
@@ -51,7 +53,7 @@
 
 1. **清晰度预检接口劫持**：
    - 云视听在播放器清晰度列表与切换选档前，会通过 `smali_classes5/com/tencent/qqlivetv/windowplayer/module/business/defauth/DefAuthRequest.smali`（L340 `makeRequestUrl()`）向 `/i-tvbin/app/playable?` 询问当前设备与账号可播最高清晰度。
-   - 客户端已将该请求导向 `:8612/_rk/<RELAY_KEY>/i-tvbin/app/playable?`，配合 `/boss/jgauth` (`:8613`) 与 `/i-tvbin/pay/trial_act` (`:8612`) 一起携带池内 SVIP 凭据，未登录状态下 UI 画质条即可直接点亮并选择 **`4K 超高清SDR [SVIP]`** 与 **`臻彩MAX [SVIP]`**。
+   - 客户端已将该请求导向 `:8601/_p/txsp/tv/tv/_rk/<RELAY_KEY>/i-tvbin/app/playable?`，配合 `/boss/jgauth` (`:8601/_p/txsp/tv/ottpauth/`) 与 `/i-tvbin/pay/trial_act` (`:8601/_p/txsp/tv/tv/`) 一起携带池内 SVIP 凭据，未登录状态下 UI 画质条即可直接点亮并选择 **`4K 超高清SDR [SVIP]`** 与 **`臻彩MAX [SVIP]`**。
 2. **双档位自动降档保护 (`isTxspSVIP` + `isHighQualityDefn`)**：
    - **踩坑点**：当后端账号池放入的是“普通腾讯 VIP”（非 SVIP）时，若 TV 端请求 `getvinfo` 时带入 `defn=uhd`/`dolby`/`hdr10`/`4k`/`imax`/`8k`/`suhd`，上游不仅不给 4K，还会直接报错并强制退回 **3 分钟试看**。
    - **解法**：在 `internal/adapters/txsp.go` 中通过 `isTxspSVIP(acc)` 检查账号 `Tokens["tier"]`、`Name`/`VIPLabel` 与 `ClientScope`；若当前为普通 VIP 服务 `tv` 客户端，则在 `RewriteURL` 与 `RewriteBody` 中自动将高画质 `defn` 参数平稳降档至 `"fhd"` (1080P)，保留整片完整正片权限；当账号为 SVIP 时放行 `uhd` / 4K 原档。
@@ -75,8 +77,8 @@
    - 使用 `javac --release 8` + `d8` + 自写 `Dex2Smali` 工具编译生成 `smali_classes7/com/ktcp/relay/TxspTvAdHelper.smali`，挂载至两处核心网络出口：
      1. **OkHttp 出口**：`smali/okhttp3/m$a.smali` (`a()Lokhttp3/m;`，L145) 调用 `TxspTvAdHelper.rewriteOkHttpUrl(Lokhttp3/i;)Lokhttp3/i;`；
      2. **AdCore HttpURLConnection 出口**：`smali_classes3/com/tencent/adcore/network/d.smali`（L817 `new URL(url)` 前）调用 `TxspTvAdHelper.rewriteAdSdkUrl(String)String`。
-   - **导流规则**：针对 `*.l.qq.com`、`l.qq.com`、`*.gdt.qq.com`、`dp3.qq.com`、`*adsmind*`、`news-l.play.*`、`p-l.play.*`、`c-l.play.*`（以及走 `rewriteAdSdkUrl` 的全部 AdCore SDK 域名，如 `dp3.play.aiseet.atianqi.com`、`news-l.play.aiseet.atianqi.com`、`livep.l.qq.com`）与路径含 `/getvmind`、`/diffvmind`、`/livemsg` 的请求，统一切向 `http://<SERVER>:8612/_rk/<RELAY_KEY>/__ad/<host><path>`。
-   - 原静态常量类 `AdConfig.smali`、`VidInfo.smali`、`tads/service/a.smali` 中的 `/livemsg`、`/getvmind`、`/diffvmind` 也已同步导至 `:8611`。
+   - **导流规则**：针对 `*.l.qq.com`、`l.qq.com`、`*.gdt.qq.com`、`dp3.qq.com`、`*adsmind*`、`news-l.play.*`、`p-l.play.*`、`c-l.play.*`（以及走 `rewriteAdSdkUrl` 的全部 AdCore SDK 域名，如 `dp3.play.aiseet.atianqi.com`、`news-l.play.aiseet.atianqi.com`、`livep.l.qq.com`）与路径含 `/getvmind`、`/diffvmind`、`/livemsg` 的请求，统一切向 `http://<SERVER>:8601/_p/txsp/tv/tv/_rk/<RELAY_KEY>/__ad/<host><path>`。
+   - 原静态常量类 `AdConfig.smali`、`VidInfo.smali`、`tads/service/a.smali` 中的 `/livemsg`、`/getvmind`、`/diffvmind` 也已同步导至 `:8601/_p/txsp/tv/vv/`。
 4. **Go 服务端响应端清洗 (`engine.go` & `txsp.go`)**：
    - `internal/relay/engine.go` 的 `adStubResponse` 对 `/__ad/` 与匹配广告特征的路径**绝不回源上游**，直接按媒体类型秒返空 XML / 空 VAST / 空 JSON (`{}` 或 `{"code":0,"ret":0,"data":{}}`)。
    - `txsp.go` `ScrubResponse` 正则抹除 `<ad>...</ad>` 与顶层 JSON `"ad":{...}` 对象，并对 M3U8 列表或嵌入 JSON 字符串的 M3U8（`stripTxspJsonEmbeddedM3U8Ads` / `stripTxspM3U8Ads`）识别 `segmenttype=2` 广告 TS 分片，连带清除其前导 `#EXTINF`、`#EXT-X-BYTERANGE` 与广告前后 `#EXT-X-DISCONTINUITY` 标版块。
@@ -121,7 +123,7 @@
 
 1. **禁止应用内更新弹窗**：
    - 在 `smali_classes2/com/ktcp/video/upgrade/self/UpgradeManager.smali`（L4726 `.method public L(ZZ)V`）直接写入 `return-void` 阻断升级检测触发；
-   - `TxspTvAdHelper` 同步拦截 `version.tgpa.qq.com`、`rconfig.qq.com` 及路径含 `/i-tvbin/upgrade`、`nativeloadpatch` 的升级请求，统一导流至 `http://<SERVER>:8615/_rk/<RELAY_KEY>/__upd/`，服务端 `updateStubResponse` 返回无新版本空 JSON，实测冷启全程无升级提示。
+   - `TxspTvAdHelper` 同步拦截 `version.tgpa.qq.com`、`rconfig.qq.com` 及路径含 `/i-tvbin/upgrade`、`nativeloadpatch` 的升级请求，统一导流至 `http://<SERVER>:8601/_p/txsp/tv/access/_rk/<RELAY_KEY>/__upd/`，服务端 `updateStubResponse` 返回无新版本空 JSON，实测冷启全程无升级提示。
 2. **TCL Android 11 电视 ADB 装包两大深坑（实测亲历）**：
    - **坑 1（禁止默认增量安装）**：直接执行 `adb install <apk>` 会触发 ADB incremental delivery，导致电视 `PackageInstallerSession.validateApkInstallLocked` 异常崩溃并使 **电视系统服务软重启 (`Zygote restart`)**；ADB 必须强制附带 `--no-incremental`。
    - **坑 2（`INSTALL_FAILED_VERIFICATION_FAILURE` 策略拦截与合规装机法）**：在系统服务软重启并唤醒预装校验服务后，来自 `shell` (UID 2000) 的 `adb install --no-incremental` 均被系统内置安装器 `com.android.packageinstaller/.verifier.VerifierReciver` 及 `OverseasAppConfig` 策略拦截拒绝。**无需也不能修改或关闭电视安全机制**，合规安装方法为：
@@ -139,7 +141,7 @@
 1. **彻底移除 `SigKiller` 与资源闪退修复**：
    - `txsp_app_final.apk` 彻底删除了 `libsigkiller.so`、`assets/origin_sig.apk` 与 `seccomp-bpf`，直接使用 Google debug 签名安装；同时使用 `scripts/fast_dex_patch.py --replace-file` 补齐原本缺失引起冷启崩溃的 `assets/loading.json`，并将纯 curl 钩子 `lib/arm64-v8a/libtxspcurl.so` 以 `ZIP_STORED` 写入。
 2. **独立极简 Native Hook (`sigkiller/jni/txspcurl.c` -> `libtxspcurl.so`)**：
-   - 在 `QQLiveApplication.attachBaseContext()` 仅加载 `"txspcurl"`；通过 `dlopen`/`android_dlopen_ext` GOT 与 `watcher_fn` 捕捉 `libtvkplayer.so` 加载后对内置 `curl_easy_setopt` 执行 AArch64 inline trampoline hook，将 Native `/checktime`、`/getvinfo` 重写进 `:8617`，消除无 hook 导致的切清晰度报错 `70101.1300091`。
+   - 在 `QQLiveApplication.attachBaseContext()` 仅加载 `"txspcurl"`；通过 `dlopen`/`android_dlopen_ext` GOT 与 `watcher_fn` 捕捉 `libtvkplayer.so` 加载后对内置 `curl_easy_setopt` 执行 AArch64 inline trampoline hook，将 Native `/checktime`、`/getvinfo` 重写进 `:8601/_p/txsp/app/vv/`，消除无 hook 导致的切清晰度报错 `70101.1300091`。
 3. **App 票据保活修复 (`Account/Refresh`) 与 `hevclv=33` 恢复 4K**：
    - 识别含 `vqq_vusession` 的 App 凭据（`vqq_appid=101795054`），通过 `POST https://pbaccess.video.qq.com/trpc.anywhere_door.account.Account/Refresh` 续期而非错用 PC Web `NewRefresh` (`video_appid=3000010`)，解决 `errcode=1110001` 与设备管理误显“Web 在线”。
    - 针对 MuMu (`PHT110` / `linuxdummy-virt`) 客户端因未过 `3840x2160` 检测而上报 `hevclv=26` 隐藏 4K 的问题，[`internal/adapters/txsp.go`](../internal/adapters/txsp.go) 在 `RewriteBody` 对带账号 App `/getvinfo`/`/batchvinfo` 请求将低档 `hevclv` 提升至 `33`（保 `cKey` 原值），在 MuMu `127.0.0.1:16480` 实测恢复《欢迎来龙餐馆》`4K` 全片播放（`preview=-8`）与冷/热启动无崩溃、切换清晰度不弹登录。
@@ -150,18 +152,18 @@
 ## 九、 云视听极光极速版 (`com.ktcp.svideo`) 改造补充
 
 > 版本基线：`com.ktcp.svideo` `14.2.2.30005` (`versionCode=1216046`，32 位 `armeabi`，V1+V2 签名，4 个 `classes*.dex`，约 `20M`)  
-> 输出产物：`dist/yst_lite_final.apk`（复用 `internal/adapters/txsp.go` `:8611/:8612/:8613`）
+> 输出产物：`dist/yst_lite_final.apk`（复用 `internal/adapters/txsp.go` `:8601/_p/txsp/tv/` 统一入口）
 
 1. **取流、播控与固定指纹**：
    - `patch_work/yst_lite/smali_classes2/com/tencent/qqlive/tvkplayer/tools/baseinfo/TVKCommParams.smali` (`getStaGuid()`)：固定返回池内绑定 `guid`（`"<ACCOUNT_BIND_GUID>"`）。
-   - `patch_work/yst_lite/smali_classes2/com/tencent/qqlive/tvkplayer/tools/config/d.smali` 与 `com/tencent/qqlive/a/a.smali`：将 `vv.video.qq.com`/`bkvv.video.qq.com` 取流与校时常量指向 `:8611`。
-   - `patch_work/yst_lite/smali_classes2/com/tencent/qqlive/tvkplayer/vinfo/vod/b.smali`（`e()` 出口）与 `e.smali`：跳过远程配置域名覆盖及 `replaceFirst("http", "https")`，直接返回 `http://<SERVER>:8611/_rk/<RELAY_KEY>/getvinfo` 与 `getvbkey`（修复首次测试因 `https` 覆盖导致 `:8611` 未命中而仅播 5 分钟的问题）。
-   - `PlayAuth.smali`（`boss/jgauth` → `:8613`）、`DefAuthRequest.smali` 与 `com/tencent/qqlive/constants/a$a.smali`（`trial_act`、`get_pay_panel`、`playable` → `:8612`）。
+   - `patch_work/yst_lite/smali_classes2/com/tencent/qqlive/tvkplayer/tools/config/d.smali` 与 `com/tencent/qqlive/a/a.smali`：将 `vv.video.qq.com`/`bkvv.video.qq.com` 取流与校时常量指向 `:8601/_p/txsp/tv/vv/`。
+   - `patch_work/yst_lite/smali_classes2/com/tencent/qqlive/tvkplayer/vinfo/vod/b.smali`（`e()` 出口）与 `e.smali`：跳过远程配置域名覆盖及 `replaceFirst("http", "https")`，直接返回 `http://<SERVER>:8601/_p/txsp/tv/vv/_rk/<RELAY_KEY>/getvinfo` 与 `getvbkey`。
+   - `PlayAuth.smali`（`boss/jgauth` → `:8601/_p/txsp/tv/ottpauth/`）、`DefAuthRequest.smali` 与 `com/tencent/qqlive/constants/a$a.smali`（`trial_act`、`get_pay_panel`、`playable` → `:8601/_p/txsp/tv/tv/`）。
 2. **解锁 1080P 高清 SDR 切换登录限制**：
    - `patch_work/yst_lite/smali/com/tencent/qqlivetv/tvplayer/i.smali` (`a(Lcom/tencent/qqlivetv/media/data/base/a;Ljava/lang/String;)Z`，L3188)：对非 VIP 档位（如“登录即享 1080P”）的本地 `UserAccountInfoServer` 登录态检查短路返回 `0x0` (`false`)，消除切 `高清SDR 1080P` 触发 `pay_def_need_login` 弹窗的问题。
 3. **去广告与禁止自更新**：
    - `AdToggle.smali` 7 项广告开关返回 `0x0`；`PlayerAdView.smali` 与 `QAdFrameAdManager.smali` 关键方法短路 `return-void`；
-   - `com/tencent/adcore/network/d.smali` 挂载精简版 `TxspTvAdHelper.rewriteAdSdkUrl`（剥离 `OkHttp` 依赖，仅保留 `AdCore` 导流至 `:8612/__ad/`）；
+   - `com/tencent/adcore/network/d.smali` 挂载精简版 `TxspTvAdHelper.rewriteAdSdkUrl`（剥离 `OkHttp` 依赖，仅保留 `AdCore` 导流至 `:8601/_p/txsp/tv/tv/__ad/`）；
    - `UpgradeManager.smali` (`a(ZZ)V`) 短路 `return-void` 禁止自更新。
 4. **实机验证（TCL 电视 `<TV_IP>:5555`）**：
-   - 经由 `MT 管理器` 安装后实测，`relay.log` 显示 `/getvinfo`（`:8611`）、`/i-tvbin/pay/trial_act`（`:8612`）、`/i-tvbin/app/playable`（`:8612`）、`/boss/jgauth`（`:8613`）全部 `status=200 hasAcc=true`，`1080P` 与 `4K` 清晰度切换均免登录正常播放。
+   - 经由 `MT 管理器` 安装后实测，`relay.log` 显示 `/getvinfo`、`/i-tvbin/pay/trial_act`、`/i-tvbin/app/playable`、`/boss/jgauth` 全部 `status=200 hasAcc=true`，`1080P` 与 `4K` 清晰度切换均免登录正常播放。
